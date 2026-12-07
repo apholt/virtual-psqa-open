@@ -1,0 +1,36 @@
+services:
+  virtual-psqa:
+    build: .
+    image: qa-virtual-psqa:latest
+    container_name: virtual-psqa
+    ports:
+      - "${VIRTUAL_PSQA_PORT:-8003}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - SSL_ENABLED=${VIRTUAL_PSQA_SSL_ENABLED:-false}
+      - AUTH_ENABLED=${VIRTUAL_PSQA_AUTH_ENABLED:-true}
+      - ORTHANC_URL=${ORTHANC_URL:-http://host.docker.internal:8042}
+      - ORTHANC_USERNAME=${ORTHANC_USER:-}
+      - ORTHANC_PASSWORD=${ORTHANC_PASSWORD:-}
+      - DATABASE_URL=sqlite:///./data/psqa.db
+      - DICOM_STORE_PATH=./data/dicom_store
+      - RESULTS_PATH=./data/results
+      - MCSQUARE_HOME=/app/MCsquare
+      - MCSQUARE_EXE=MCsquare_linux_avx2
+      - MCSQUARE_BINARY=/app/MCsquare/MCsquare_linux_avx2
+    volumes:
+      - ./backend/data:/app/backend/data
+    networks:
+      - qa-net
+    restart: unless-stopped
+    labels:
+      - "qa.dashboard.managed=true"
+      - "qa.dashboard.name=Virtual QA/SDC"
+      - "qa.dashboard.category=web"
+      - "qa.dashboard.url=http://${HOST_IP:-localhost}:${VIRTUAL_PSQA_PORT:-8003}"
+      - "qa.dashboard.health_url=http://virtual-psqa:8000/login"
+
+networks:
+  qa-net:
+    external: true
