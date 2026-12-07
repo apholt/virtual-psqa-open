@@ -11,7 +11,76 @@ Virtual PSQA combines **FastAPI**, **React / Vite**, and **openMCsquare** to pro
 * **Interrupted Delivery Flagging & Re-upload**: Automated detection of early beam terminations and shortfalls, with 1-click re-upload for merged/corrected records.
 * **Orthanc PACS / DICOM VNA Integration**: Built-in DICOMWeb query and retrieval of patient plans, records, and daily CBCTs.
 * **AAPM TG-218 3D Gamma Analysis**: Multi-comparison 3D gamma analysis (MC vs. TPS, Log vs. Rx, Synthetic CT vs. TPS) with customizable DTA, dose difference, and isodose thresholds.
+* **openMCsquare Robustness & DVH Analysis**: Multi-scenario setup and proton range uncertainty evaluation (9-scenario and 21-scenario) with target/OAR DVH bands and dosimetric criteria tables.
+* **Distributed Compute Cluster & ML Prediction**: Offload beam-level Monte Carlo simulations across idle clinic workstations (`cluster_worker/`) and predict QA pass/fail outcomes using a trained Random Forest engine.
 * **Air-gapped & Zero-PHI**: Operates strictly within your clinic LAN with zero external cloud dependencies.
+
+---
+
+## Platform Showcase
+
+### 1. Clinical Dashboard & HIPAA Authentication
+Track patient plans across clinical evidence gates, query Orthanc PACS, or ingest DICOM plans and RT Ion Treatment Records from a single action-list dashboard protected by TLS, role-based access, and 15-minute idle timeouts.
+
+![Clinical Action-List Dashboard](docs/screenshots/dashboard.jpg)
+
+<p align="center">
+  <img src="docs/screenshots/login.jpg" alt="HIPAA-Compliant Login Gate" width="380" />
+</p>
+
+### 2. Secondary Monte Carlo Dose & 3D Gamma Analysis
+Inspect openMCsquare secondary dose calculations side-by-side against the TPS reference dose and 3D gamma pass/fail maps on planning CT slices—both as a summed composite plan and per individual beam.
+
+![Composite Dose and 3D Gamma Analysis](docs/screenshots/dose-gamma-composite.jpg)
+
+![Single-Beam Dose and Gamma Inspection](docs/screenshots/dose-gamma-single-beam.jpg)
+
+### 3. openMCsquare Robustness & DVH Predictions
+Configure isocenter setup uncertainty (±2 to ±5 mm) and proton range uncertainty (±2% to ±5%) across 9-scenario or 21-scenario evaluations, compare nominal TPS vs. MC DVH curves with worst-case uncertainty envelopes, and review automated `ROBUST PASS` criteria summaries.
+
+![DVH Robustness Settings](docs/screenshots/dvh-robustness-settings.jpg)
+
+![Multi-ROI DVH Curves and Uncertainty Envelopes](docs/screenshots/dvh-curves.jpg)
+
+![Robustness Dosimetric Criteria Summary](docs/screenshots/dvh-pass-fail.jpg)
+
+### 4. Fractional Delivery Log QA, 6-DoF Couch Tracking & TG-275 Chart Checks
+Verify fraction-by-fraction meterset accuracy, isocenter spot positions, and energy-layer breakdowns from RT Ion Treatment Records; monitor longitudinal 6-DoF couch shifts against ±3 mm action thresholds; and complete AAPM TG-275 weekly physics chart checks with HTML report export.
+
+![Fraction Clinical Delivery Log QA](docs/screenshots/fraction-log-qa.jpg)
+
+![Fractional 6-DoF Couch Position and Rotation Tracking](docs/screenshots/couch-6dof-tracking.jpg)
+
+<p align="center">
+  <img src="docs/screenshots/physics-chart-check.jpg" alt="AAPM TG-275 Physics Chart Check Review" width="760" />
+</p>
+
+### 5. Machine Learning Prediction Engine
+Evaluate Random Forest models trained on historical beam complexity and MCsquare features with cross-validated AUC, accuracy, sensitivity/specificity, feature importance rankings, and Group-KFold confusion matrices.
+
+![Machine Learning Prediction Engine Insights](docs/screenshots/ml-model-insights.jpg)
+
+### 6. Engine Configuration, Distributed Compute & HIPAA Audit Trail
+Configure clinical gamma tolerances, Orthanc PACS/VNA connections, openMCsquare BDL/HU calibration tables, idle-aware worker nodes across the clinic LAN, and inspect tamper-evident HIPAA § 164.312(b) audit logs with CSV export.
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/settings-pipeline-orthanc.jpg" alt="Gamma Pipeline and Orthanc PACS Settings" />
+      <p align="center"><sub><b>Gamma Pipeline &amp; Orthanc PACS Integration</b></sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/settings-mcsquare.jpg" alt="openMCsquare Engine and Calibration Settings" />
+      <p align="center"><sub><b>openMCsquare Engine, BDL &amp; CT Calibration</b></sub></p>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/screenshots/cluster-worker.jpg" alt="Distributed MCsquare Compute Cluster" width="760" />
+</p>
+
+![HIPAA Security and Audit Logs](docs/screenshots/audit-logs.jpg)
 
 ---
 
