@@ -63,7 +63,7 @@ REM 3. Ensure backend\.env exists
 if not exist "%ROOT%backend\.env" (
     if exist "%ROOT%backend\.env.example" (
         copy "%ROOT%backend\.env.example" "%ROOT%backend\.env" >nul
-        echo [INFO] Created backend\.env from template (.env.example).
+        echo [INFO] Created backend\.env from template ^(.env.example^).
     )
 )
 
@@ -88,6 +88,6 @@ echo.
 
 if errorlevel 1 (
     echo.
-    echo [ERROR] Server exited with code %errorlevel%.
+    echo [ERROR] Server exited with code !errorlevel!.
     pause
 )
