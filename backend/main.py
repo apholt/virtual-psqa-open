@@ -7,6 +7,7 @@ http://<workstation-IP>:8000
 from __future__ import annotations
 
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import sys
 from contextlib import asynccontextmanager
@@ -61,11 +62,79 @@ from routers import (
 from middleware.auth_middleware import AuthMiddleware
 from services.folder_watcher import DicomFolderWatcher
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+
+
+def configure_logging(log_file_override: str | None = None) -> Path | None:
+    """
+    Configure console and rotating-file logging for diagnostics.
+    Returns the resolved log file path if file logging is active, else None.
+    """
+    level_name = str(getattr(settings, "LOG_LEVEL", "INFO") or "INFO").upper()
+    level = getattr(logging, level_name, logging.INFO)
+
+    logging.basicConfig(level=level, format=LOG_FORMAT)
+    root_logger = logging.getLogger()
+    root_logger.setLevel(level)
+
+    raw_path = (
+        log_file_override
+        if log_file_override is not None
+        else str(getattr(settings, "LOG_FILE_PATH", "") or "")
+    ).strip()
+    if not raw_path:
+        return None
+
+    log_path = Path(raw_path)
+    if not log_path.is_absolute():
+        log_path = Path(__file__).parent / log_path
+    resolved_log_path = log_path.resolve()
+
+    try:
+        resolved_log_path.parent.mkdir(parents=True, exist_ok=True)
+        max_bytes = max(1024, int(getattr(settings, "LOG_MAX_BYTES", 10 * 1024 * 1024)))
+        backup_count = max(1, int(getattr(settings, "LOG_BACKUP_COUNT", 5)))
+        formatter = logging.Formatter(LOG_FORMAT)
+
+        # Attach to root logger plus any non-propagating uvicorn loggers so
+        # application, pipeline, import, and HTTP errors land in one file.
+        target_loggers = [root_logger]
+        for uv_name in ("uvicorn.error", "uvicorn.access"):
+            uv_logger = logging.getLogger(uv_name)
+            if not uv_logger.propagate:
+                target_loggers.append(uv_logger)
+
+        shared_handler: RotatingFileHandler | None = None
+        for target_logger in target_loggers:
+            already_attached = any(
+                isinstance(h, RotatingFileHandler)
+                and Path(h.baseFilename).resolve() == resolved_log_path
+                for h in target_logger.handlers
+            )
+            if not already_attached:
+                if shared_handler is None:
+                    shared_handler = RotatingFileHandler(
+                        str(resolved_log_path),
+                        maxBytes=max_bytes,
+                        backupCount=backup_count,
+                        encoding="utf-8",
+                    )
+                    shared_handler.setLevel(level)
+                    shared_handler.setFormatter(formatter)
+                target_logger.addHandler(shared_handler)
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            f"Could not initialize log file at '{resolved_log_path}': {exc}"
+        )
+        return None
+
+    return resolved_log_path
+
+
+_active_log_file = configure_logging()
 logger = logging.getLogger(__name__)
+if _active_log_file is not None:
+    logger.info(f"Application diagnostics logging to: {_active_log_file}")
 
 watcher: DicomFolderWatcher | None = None
 
@@ -310,6 +379,7 @@ def handle_new_dicom_folder(folder_path: str) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global watcher
+    configure_logging()
     # Clean up jobs orphaned by the previous shutdown BEFORE anything else
     # (watcher/pipeline may queue new jobs immediately).
     _reap_orphaned_jobs()

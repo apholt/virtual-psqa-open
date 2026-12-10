@@ -168,6 +168,12 @@ class Settings(BaseSettings):
     CLUSTER_IDLE_MINUTES: float = 5.0
     CLUSTER_MAX_CPU_PCT: float = 30.0
 
+    # Application diagnostics logging
+    LOG_FILE_PATH: str = "./data/logs/virtual_psqa.log"
+    LOG_LEVEL: str = "INFO"
+    LOG_MAX_BYTES: int = 10 * 1024 * 1024  # 10 MB per log file
+    LOG_BACKUP_COUNT: int = 5
+
 
 settings = Settings()
 
