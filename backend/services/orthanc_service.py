@@ -122,14 +122,17 @@ def search_orthanc_patients(
     with get_orthanc_client() as client:
         q = (query or "").strip()
         if not q or q == "*":
-            # List recent patients
+            # List recent patients (Orthanc requires both 'since' and 'limit' when paginating)
             try:
-                resp = client.get(f"/patients?limit={limit}")
-                if resp.status_code == 200:
-                    for pid in resp.json():
-                        if pid not in seen_ids:
-                            seen_ids.add(pid)
-                            matched_orthanc_ids.append(pid)
+                resp = client.get(f"/patients?since=0&limit={limit}")
+                if resp.status_code != 200:
+                    raise ValueError(
+                        f"Orthanc returned HTTP {resp.status_code}: {resp.text[:200]}"
+                    )
+                for pid in resp.json():
+                    if pid and pid not in seen_ids:
+                        seen_ids.add(pid)
+                        matched_orthanc_ids.append(pid)
             except Exception as exc:
                 logger.error(f"Failed to fetch Orthanc patient list: {exc}")
                 raise ValueError(f"Failed to query Orthanc: {exc}")

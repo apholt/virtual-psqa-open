@@ -138,6 +138,64 @@ def test_search_orthanc_patients(client):
         assert p["studies_count"] == 1
 
 
+def test_list_orthanc_patients_includes_since_parameter(client):
+    """Empty or wildcard search queries must send both since=0 and limit to Orthanc /patients."""
+    seen_urls = []
+
+    mock_list_resp = MagicMock()
+    mock_list_resp.status_code = 200
+    mock_list_resp.json.return_value = ["orthanc-pat-1"]
+
+    mock_pat_resp = MagicMock()
+    mock_pat_resp.status_code = 200
+    mock_pat_resp.json.return_value = {
+        "ID": "orthanc-pat-1",
+        "MainDicomTags": {
+            "PatientID": "TEST_PAT_001",
+            "PatientName": "DOE^JANE",
+            "PatientBirthDate": "19850512",
+            "PatientSex": "F",
+        },
+        "Studies": ["study-1"],
+    }
+
+    def mock_get(url):
+        seen_urls.append(url)
+        if url.startswith("/patients?"):
+            assert "since=0" in url
+            assert "limit=40" in url
+            return mock_list_resp
+        if url == "/patients/orthanc-pat-1":
+            return mock_pat_resp
+        return MagicMock(status_code=404)
+
+    mock_client = MockOrthancClient(get_handler=mock_get)
+
+    with patch("services.orthanc_service.get_orthanc_client", return_value=mock_client):
+        for path in ("/api/orthanc/patients?limit=40", "/api/orthanc/patients?query=*&limit=40"):
+            res = client.get(path)
+            assert res.status_code == 200
+            patients = res.json()
+            assert len(patients) == 1
+            assert patients[0]["orthanc_id"] == "orthanc-pat-1"
+
+    assert "/patients?since=0&limit=40" in seen_urls
+
+
+def test_list_orthanc_patients_http_error(client):
+    """Non-200 responses from Orthanc /patients should surface as a 502 error rather than an empty list."""
+    mock_err_resp = MagicMock()
+    mock_err_resp.status_code = 400
+    mock_err_resp.text = 'Bad request: missing "since" argument'
+
+    mock_client = MockOrthancClient(get_handler=lambda url: mock_err_resp)
+
+    with patch("services.orthanc_service.get_orthanc_client", return_value=mock_client):
+        res = client.get("/api/orthanc/patients?limit=40")
+        assert res.status_code == 502
+        assert "HTTP 400" in res.json()["detail"]
+
+
 # ---------------------------------------------------------------------------
 # Test Patient Details & Categorization
 # ---------------------------------------------------------------------------
