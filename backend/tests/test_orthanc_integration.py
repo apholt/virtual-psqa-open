@@ -138,38 +138,42 @@ def test_search_orthanc_patients(client):
         assert p["studies_count"] == 1
 
 
-def test_list_orthanc_patients_includes_since_parameter(client):
-    """Empty or wildcard search queries must send both since=0 and limit to Orthanc /patients."""
-    seen_urls = []
+def test_list_orthanc_patients_uses_tools_find_expanded(client):
+    """Empty or wildcard search queries must query POST /tools/find with Expand=True, Since=0, and Limit."""
+    seen_posts = []
+    seen_gets = []
 
-    mock_list_resp = MagicMock()
-    mock_list_resp.status_code = 200
-    mock_list_resp.json.return_value = ["orthanc-pat-1"]
-
-    mock_pat_resp = MagicMock()
-    mock_pat_resp.status_code = 200
-    mock_pat_resp.json.return_value = {
-        "ID": "orthanc-pat-1",
-        "MainDicomTags": {
-            "PatientID": "TEST_PAT_001",
-            "PatientName": "DOE^JANE",
-            "PatientBirthDate": "19850512",
-            "PatientSex": "F",
-        },
-        "Studies": ["study-1"],
-    }
+    mock_find_resp = MagicMock()
+    mock_find_resp.status_code = 200
+    mock_find_resp.json.return_value = [
+        {
+            "ID": "orthanc-pat-1",
+            "MainDicomTags": {
+                "PatientID": "TEST_PAT_001",
+                "PatientName": "DOE^JANE",
+                "PatientBirthDate": "19850512",
+                "PatientSex": "F",
+            },
+            "Studies": ["study-1"],
+        }
+    ]
 
     def mock_get(url):
-        seen_urls.append(url)
-        if url.startswith("/patients?"):
-            assert "since=0" in url
-            assert "limit=40" in url
-            return mock_list_resp
-        if url == "/patients/orthanc-pat-1":
-            return mock_pat_resp
+        seen_gets.append(url)
         return MagicMock(status_code=404)
 
-    mock_client = MockOrthancClient(get_handler=mock_get)
+    def mock_post(url, json=None):
+        seen_posts.append((url, json))
+        if url == "/tools/find":
+            assert json["Level"] == "Patient"
+            assert json["Query"] == {}
+            assert json["Expand"] is True
+            assert json["Since"] == 0
+            assert json["Limit"] == 40
+            return mock_find_resp
+        return MagicMock(status_code=404)
+
+    mock_client = MockOrthancClient(get_handler=mock_get, post_handler=mock_post)
 
     with patch("services.orthanc_service.get_orthanc_client", return_value=mock_client):
         for path in ("/api/orthanc/patients?limit=40", "/api/orthanc/patients?query=*&limit=40"):
@@ -178,22 +182,215 @@ def test_list_orthanc_patients_includes_since_parameter(client):
             patients = res.json()
             assert len(patients) == 1
             assert patients[0]["orthanc_id"] == "orthanc-pat-1"
+            assert patients[0]["patient_id"] == "TEST_PAT_001"
 
-    assert "/patients?since=0&limit=40" in seen_urls
+    assert len(seen_posts) == 2
+    assert seen_gets == []
 
 
 def test_list_orthanc_patients_http_error(client):
-    """Non-200 responses from Orthanc /patients should surface as a 502 error rather than an empty list."""
+    """Non-200 responses from Orthanc /tools/find should surface as a 502 error rather than an empty list."""
     mock_err_resp = MagicMock()
     mock_err_resp.status_code = 400
-    mock_err_resp.text = 'Bad request: missing "since" argument'
+    mock_err_resp.text = "Bad request"
 
-    mock_client = MockOrthancClient(get_handler=lambda url: mock_err_resp)
+    mock_client = MockOrthancClient(post_handler=lambda url, json=None: mock_err_resp)
 
     with patch("services.orthanc_service.get_orthanc_client", return_value=mock_client):
         res = client.get("/api/orthanc/patients?limit=40")
         assert res.status_code == 502
         assert "HTTP 400" in res.json()["detail"]
+
+
+def test_search_orthanc_patients_expanded_no_n_plus_1(client):
+    """Named search queries with Expand=True must not issue follow-up GET /patients/{id} calls."""
+    seen_gets = []
+
+    def mock_get(url):
+        seen_gets.append(url)
+        return MagicMock(status_code=404)
+
+    def mock_post(url, json=None):
+        if url == "/tools/find":
+            assert json.get("Expand") is True
+            assert json.get("CaseSensitive") is False
+            resp = MagicMock(status_code=200)
+            resp.json.return_value = [
+                {
+                    "ID": "orthanc-pat-2",
+                    "MainDicomTags": {
+                        "PatientID": "PID_002",
+                        "PatientName": "SMITH^ALEX",
+                        "PatientBirthDate": "19790101",
+                        "PatientSex": "M",
+                    },
+                    "Studies": ["study-a", "study-b"],
+                }
+            ]
+            return resp
+        return MagicMock(status_code=404)
+
+    mock_client = MockOrthancClient(get_handler=mock_get, post_handler=mock_post)
+
+    with patch("services.orthanc_service.get_orthanc_client", return_value=mock_client):
+        res = client.get("/api/orthanc/patients?query=SMITH")
+        assert res.status_code == 200
+        patients = res.json()
+        assert len(patients) == 1
+        assert patients[0]["patient_id"] == "PID_002"
+        assert patients[0]["studies_count"] == 2
+
+    assert seen_gets == []
+
+
+def test_get_patient_details_uses_tools_find_and_avoids_ct_simplified_tags(client):
+    """
+    Patient details lookup must use POST /tools/find for studies, series, and RT RequestedTags,
+    performing zero /studies/{id}, zero /series/{id}, and zero /instances/.../simplified-tags
+    requests across CT, CBCT, RTSTRUCT, REG, RTPLAN, RTDOSE, and RTRECORD series.
+    """
+    seen_gets = []
+    seen_posts = []
+
+    all_series_objs = [
+        {
+            "ID": "ser-plan",
+            "ParentStudy": "study-1",
+            "MainDicomTags": {"Modality": "RTPLAN", "SeriesDescription": "Plan_01", "SeriesDate": "20260901", "SeriesInstanceUID": "uid.plan"},
+            "Instances": ["inst-plan"],
+        },
+        {
+            "ID": "ser-dose",
+            "ParentStudy": "study-1",
+            "MainDicomTags": {"Modality": "RTDOSE", "SeriesDescription": "TPS Dose", "SeriesDate": "20260901", "SeriesInstanceUID": "uid.dose"},
+            "Instances": ["inst-dose"],
+        },
+        {
+            "ID": "ser-struct",
+            "ParentStudy": "study-1",
+            "MainDicomTags": {"Modality": "RTSTRUCT", "SeriesDescription": "Contours", "SeriesDate": "20260901", "SeriesInstanceUID": "uid.struct"},
+            "Instances": ["inst-struct"],
+        },
+        {
+            "ID": "ser-ct",
+            "ParentStudy": "study-1",
+            "MainDicomTags": {"Modality": "CT", "SeriesDescription": "Planning CT", "SeriesDate": "20260901", "SeriesInstanceUID": "uid.ct"},
+            "Instances": ["inst-ct1", "inst-ct2"],
+        },
+        {
+            "ID": "ser-cbct",
+            "ParentStudy": "study-1",
+            "MainDicomTags": {"Modality": "CT", "SeriesDescription": "Daily CBCT Fx 1", "SeriesDate": "20260905", "SeriesInstanceUID": "uid.cbct"},
+            "Instances": ["inst-cbct1", "inst-cbct2"],
+        },
+        {
+            "ID": "ser-reg",
+            "ParentStudy": "study-1",
+            "MainDicomTags": {"Modality": "REG", "SeriesDescription": "Match Fx 1", "SeriesDate": "20260905", "SeriesInstanceUID": "uid.reg"},
+            "Instances": ["inst-reg"],
+        },
+        {
+            "ID": "ser-rec",
+            "ParentStudy": "study-1",
+            "MainDicomTags": {"Modality": "RTRECORD", "SeriesDescription": "Fx 1 Record", "SeriesDate": "20260905", "SeriesInstanceUID": "uid.rec"},
+            "Instances": ["inst-rec"],
+        },
+    ]
+
+    rt_requested_tags = {
+        "ser-plan": {
+            "SOPClassUID": "1.2.840.10008.5.1.4.1.1.481.8",
+            "SOPInstanceUID": "sop.plan",
+            "RTPlanLabel": "Plan_01",
+            "FractionGroupSequence": [{"NumberOfFractionsPlanned": 25}],
+            "IonBeamSequence": [{"BeamNumber": 1, "TreatmentDeliveryType": "TREATMENT"}],
+        },
+        "ser-dose": {
+            "SOPClassUID": "1.2.840.10008.5.1.4.1.1.481.2",
+            "SOPInstanceUID": "sop.dose",
+            "DoseSummationType": "PLAN",
+            "ReferencedRTPlanSequence": [{"ReferencedSOPInstanceUID": "sop.plan"}],
+        },
+        "ser-rec": {
+            "SOPClassUID": "1.2.840.10008.5.1.4.1.1.481.7",
+            "SOPInstanceUID": "sop.rec",
+            "TreatmentDate": "20260905",
+            "TreatmentDeliveryType": "TREATMENT",
+            "FractionGroupSequence": [{"ReferencedFractionNumber": 1}],
+        },
+    }
+
+    def mock_get(url):
+        seen_gets.append(url)
+        if url == "/patients/pat-fast":
+            return MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "ID": "pat-fast",
+                    "MainDicomTags": {"PatientID": "FAST_001", "PatientName": "FAST^PATIENT"},
+                    "Studies": ["study-1"],
+                },
+            )
+        return MagicMock(status_code=404)
+
+    def mock_post(url, json=None):
+        seen_posts.append((url, json))
+        if url != "/tools/find":
+            return MagicMock(status_code=404)
+
+        level = json.get("Level")
+        if level == "Study":
+            return MagicMock(
+                status_code=200,
+                json=lambda: [
+                    {
+                        "ID": "study-1",
+                        "MainDicomTags": {
+                            "StudyDescription": "Proton Plan",
+                            "StudyDate": "20260901",
+                            "StudyInstanceUID": "1.2.3.4",
+                        },
+                        "Series": [s["ID"] for s in all_series_objs],
+                    }
+                ],
+            )
+        if level == "Series":
+            mod_filter = (json.get("Query") or {}).get("Modality")
+            req_tags = json.get("RequestedTags")
+            # Ensure CT/CBCT/RTSTRUCT/REG never appear in RequestedTags queries
+            if req_tags:
+                assert mod_filter not in ("CT", "RTSTRUCT", "REG")
+            filtered = []
+            for s in all_series_objs:
+                if mod_filter and s["MainDicomTags"]["Modality"] != mod_filter:
+                    continue
+                item = dict(s)
+                if req_tags and s["ID"] in rt_requested_tags:
+                    item["RequestedTags"] = rt_requested_tags[s["ID"]]
+                filtered.append(item)
+            return MagicMock(status_code=200, json=lambda: filtered)
+        return MagicMock(status_code=404)
+
+    mock_client = MockOrthancClient(get_handler=mock_get, post_handler=mock_post)
+    with patch("services.orthanc_service.get_orthanc_client", return_value=mock_client):
+        res = client.get("/api/orthanc/patients/pat-fast")
+        assert res.status_code == 200
+        data = res.json()
+
+    assert len(data["plans"]) == 1
+    assert data["plans"][0]["plan_label"] == "Plan_01"
+    assert data["plans"][0]["number_of_fractions"] == 25
+    assert data["plans"][0]["number_of_fields"] == 1
+    assert data["plans"][0]["dose_series_id"] == "ser-dose"
+    assert data["plans"][0]["struct_series_id"] == "ser-struct"
+    assert data["plans"][0]["planning_ct_series_id"] == "ser-ct"
+    assert len(data["rt_records"]) == 1
+    assert data["rt_records"][0]["fraction_number"] == 1
+    assert len(data["offline_images"]) == 3
+
+    # Verify ONLY the single /patients/pat-fast GET was issued — zero N+1 GETs
+    assert seen_gets == ["/patients/pat-fast"]
+    assert all(url == "/tools/find" for url, _ in seen_posts)
 
 
 # ---------------------------------------------------------------------------

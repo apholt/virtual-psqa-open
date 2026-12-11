@@ -495,22 +495,34 @@ export const saveOirSignOff = saveOirChartCheck;
 // Orthanc PACS / VNA Integration API
 // ---------------------------------------------------------------------------
 
+const ORTHANC_QUERY_TIMEOUT_MS = 60000;
+const ORTHANC_IMPORT_TIMEOUT_MS = 180000;
+
 export const getOrthancStatus = (params?: {
   url?: string;
   username?: string;
   password?: string;
-}) => api.get<OrthancStatus>("/orthanc/status", { params }).then((r) => r.data);
+}) =>
+  api
+    .get<OrthancStatus>("/orthanc/status", {
+      params,
+      timeout: ORTHANC_QUERY_TIMEOUT_MS,
+    })
+    .then((r) => r.data);
 
 export const searchOrthancPatients = (query: string = "", limit: number = 50) =>
   api
     .get<OrthancPatientSummary[]>("/orthanc/patients", {
       params: { query, limit },
+      timeout: ORTHANC_QUERY_TIMEOUT_MS,
     })
     .then((r) => r.data);
 
 export const getOrthancPatientDetails = (patientOrthancId: string) =>
   api
-    .get<OrthancPatientDetails>(`/orthanc/patients/${patientOrthancId}`)
+    .get<OrthancPatientDetails>(`/orthanc/patients/${patientOrthancId}`, {
+      timeout: ORTHANC_QUERY_TIMEOUT_MS,
+    })
     .then((r) => r.data);
 
 export const importPlanFromOrthanc = (payload: {
@@ -520,25 +532,32 @@ export const importPlanFromOrthanc = (payload: {
   ct_series_id?: string | null;
 }) =>
   api
-    .post<PlanIngestionResponse>("/orthanc/import/plan", payload)
+    .post<PlanIngestionResponse>("/orthanc/import/plan", payload, {
+      timeout: ORTHANC_IMPORT_TIMEOUT_MS,
+    })
     .then((r) => r.data);
 
 export const getAvailableOrthancRTRecords = (planId: number) =>
   api
-    .get<OrthancRTRecordItem[]>(`/orthanc/plans/${planId}/available-rtrecords`)
+    .get<OrthancRTRecordItem[]>(`/orthanc/plans/${planId}/available-rtrecords`, {
+      timeout: ORTHANC_QUERY_TIMEOUT_MS,
+    })
     .then((r) => r.data);
 
 export const importOrthancRTRecords = (planId: number, seriesIds: string[]) =>
   api
-    .post<any>(`/orthanc/plans/${planId}/import-rtrecords`, {
-      series_ids: seriesIds,
-    })
+    .post<any>(
+      `/orthanc/plans/${planId}/import-rtrecords`,
+      { series_ids: seriesIds },
+      { timeout: ORTHANC_IMPORT_TIMEOUT_MS }
+    )
     .then((r) => r.data);
 
 export const getAvailableOrthancOfflineImages = (planId: number) =>
   api
     .get<OrthancAvailableOfflineImages>(
-      `/orthanc/plans/${planId}/available-offline-images`
+      `/orthanc/plans/${planId}/available-offline-images`,
+      { timeout: ORTHANC_QUERY_TIMEOUT_MS }
     )
     .then((r) => r.data);
 
@@ -551,7 +570,9 @@ export const importOrthancOfflineImages = (
   }
 ) =>
   api
-    .post<any>(`/orthanc/plans/${planId}/import-offline-images`, payload)
+    .post<any>(`/orthanc/plans/${planId}/import-offline-images`, payload, {
+      timeout: ORTHANC_IMPORT_TIMEOUT_MS,
+    })
     .then((r) => r.data);
 
 export const testOrthancConnection = (payload?: {

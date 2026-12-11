@@ -107,100 +107,121 @@ def check_orthanc_connection(
 # Patient Search
 # ---------------------------------------------------------------------------
 
+def _parse_patient_summary(
+    p_data: dict[str, Any],
+    orthanc_id: str,
+    db: Optional[Session] = None,
+) -> dict[str, Any]:
+    """Build a normalized patient summary dict from an Orthanc /patients or /tools/find record."""
+    main_tags = p_data.get("MainDicomTags", {}) or {}
+    pid = str(main_tags.get("PatientID", "UNKNOWN") or "UNKNOWN")
+    pname = str(main_tags.get("PatientName", "") or "").replace("^", " ").strip()
+    dob = str(main_tags.get("PatientBirthDate", "") or "")
+    sex = str(main_tags.get("PatientSex", "") or "")
+
+    is_imported = False
+    local_patient_id: Optional[int] = None
+    local_plans: list[dict[str, Any]] = []
+
+    if db is not None:
+        local_p = db.query(Patient).filter_by(patient_id=pid).first()
+        if local_p:
+            is_imported = True
+            local_patient_id = local_p.id
+            local_plans = [
+                {
+                    "id": pl.id,
+                    "plan_label": pl.plan_label,
+                    "plan_name": pl.plan_name,
+                    "qa_status": pl.qa_status,
+                }
+                for pl in local_p.plans
+            ]
+
+    return {
+        "orthanc_id": orthanc_id,
+        "patient_id": pid,
+        "patient_name": pname,
+        "date_of_birth": dob,
+        "sex": sex,
+        "studies_count": len(p_data.get("Studies", []) or []),
+        "is_imported": is_imported,
+        "local_patient_id": local_patient_id,
+        "local_plans": local_plans,
+    }
+
+
 def search_orthanc_patients(
     query: str = "",
     limit: int = 50,
     db: Optional[Session] = None,
 ) -> list[dict[str, Any]]:
     """
-    Search Orthanc for patients matching query in PatientID or PatientName.
-    Returns list of patient summaries with local DB import status.
+    Search Orthanc for patients matching query in PatientID or PatientName
+    using Orthanc's /tools/find index with Expand=True to avoid N+1 requests.
     """
-    matched_orthanc_ids: list[str] = []
-    seen_ids: set[str] = set()
+    matched_patients: dict[str, Optional[dict[str, Any]]] = {}
 
     with get_orthanc_client() as client:
         q = (query or "").strip()
         if not q or q == "*":
-            # List recent patients (Orthanc requires both 'since' and 'limit' when paginating)
             try:
-                resp = client.get(f"/patients?since=0&limit={limit}")
+                payload = {
+                    "Level": "Patient",
+                    "Query": {},
+                    "Expand": True,
+                    "Limit": limit,
+                    "Since": 0,
+                }
+                resp = client.post("/tools/find", json=payload)
                 if resp.status_code != 200:
                     raise ValueError(
                         f"Orthanc returned HTTP {resp.status_code}: {resp.text[:200]}"
                     )
-                for pid in resp.json():
-                    if pid and pid not in seen_ids:
-                        seen_ids.add(pid)
-                        matched_orthanc_ids.append(pid)
+                for item in resp.json():
+                    if isinstance(item, dict):
+                        pid = item.get("ID")
+                        if pid and pid not in matched_patients:
+                            matched_patients[pid] = item
+                    elif isinstance(item, str) and item not in matched_patients:
+                        matched_patients[item] = None
+            except ValueError:
+                raise
             except Exception as exc:
                 logger.error(f"Failed to fetch Orthanc patient list: {exc}")
                 raise ValueError(f"Failed to query Orthanc: {exc}")
         else:
-            # Query by PatientID and PatientName
+            # Query by PatientID and PatientName with Expand=True
             for tag_name in ["PatientID", "PatientName"]:
                 try:
                     payload = {
                         "Level": "Patient",
                         "Query": {tag_name: f"*{q}*"},
+                        "CaseSensitive": False,
+                        "Expand": True,
                         "Limit": limit,
                     }
                     resp = client.post("/tools/find", json=payload)
                     if resp.status_code == 200:
-                        results = resp.json()
-                        for item in results:
-                            pid = item if isinstance(item, str) else item.get("ID")
-                            if pid and pid not in seen_ids:
-                                seen_ids.add(pid)
-                                matched_orthanc_ids.append(pid)
+                        for item in resp.json():
+                            if isinstance(item, dict):
+                                pid = item.get("ID")
+                                if pid and pid not in matched_patients:
+                                    matched_patients[pid] = item
+                            elif isinstance(item, str) and item not in matched_patients:
+                                matched_patients[item] = None
                 except Exception as exc:
                     logger.debug(f"Orthanc find by {tag_name} error: {exc}")
 
-        # Fetch details for each matched patient
         patients_list: list[dict[str, Any]] = []
-        for orthanc_id in matched_orthanc_ids[:limit]:
+        for orthanc_id, p_data in list(matched_patients.items())[:limit]:
             try:
-                p_resp = client.get(f"/patients/{orthanc_id}")
-                if p_resp.status_code != 200:
-                    continue
-                p_data = p_resp.json()
-                main_tags = p_data.get("MainDicomTags", {})
-                pid = str(main_tags.get("PatientID", "UNKNOWN") or "UNKNOWN")
-                pname = str(main_tags.get("PatientName", "") or "").replace("^", " ").strip()
-                dob = str(main_tags.get("PatientBirthDate", "") or "")
-                sex = str(main_tags.get("PatientSex", "") or "")
-
-                # Check if patient exists in local Virtual-PSQA database
-                is_imported = False
-                local_patient_id: Optional[int] = None
-                local_plans: list[dict[str, Any]] = []
-
-                if db is not None:
-                    local_p = db.query(Patient).filter_by(patient_id=pid).first()
-                    if local_p:
-                        is_imported = True
-                        local_patient_id = local_p.id
-                        local_plans = [
-                            {
-                                "id": pl.id,
-                                "plan_label": pl.plan_label,
-                                "plan_name": pl.plan_name,
-                                "qa_status": pl.qa_status,
-                            }
-                            for pl in local_p.plans
-                        ]
-
-                patients_list.append({
-                    "orthanc_id": orthanc_id,
-                    "patient_id": pid,
-                    "patient_name": pname,
-                    "date_of_birth": dob,
-                    "sex": sex,
-                    "studies_count": len(p_data.get("Studies", [])),
-                    "is_imported": is_imported,
-                    "local_patient_id": local_patient_id,
-                    "local_plans": local_plans,
-                })
+                if p_data is None:
+                    p_resp = client.get(f"/patients/{orthanc_id}")
+                    if p_resp.status_code != 200:
+                        continue
+                    p_data = p_resp.json()
+                patients_list.append(_parse_patient_summary(p_data, orthanc_id, db=db))
             except Exception as exc:
                 logger.warning(f"Error reading patient {orthanc_id}: {exc}")
 
@@ -278,6 +299,44 @@ def _score_dose_candidate(
     return score
 
 
+_RT_REQUESTED_TAGS_BY_MODALITY: dict[str, list[str]] = {
+    "RTPLAN": [
+        "SOPClassUID",
+        "SOPInstanceUID",
+        "RTPlanLabel",
+        "RTPlanName",
+        "FractionGroupSequence",
+        "IonBeamSequence",
+        "BeamSequence",
+    ],
+    "RTDOSE": [
+        "SOPClassUID",
+        "SOPInstanceUID",
+        "DoseSummationType",
+        "ReferencedRTPlanSequence",
+    ],
+}
+_RTRECORD_REQUESTED_TAGS: list[str] = [
+    "SOPClassUID",
+    "SOPInstanceUID",
+    "TreatmentDate",
+    "TreatmentTime",
+    "TreatmentDeliveryType",
+    "FractionGroupSequence",
+    "TreatmentTerminationStatus",
+    "TreatmentStatusComment",
+]
+
+
+def _requested_tags_for_modality(modality: str) -> list[str]:
+    if modality in _RT_REQUESTED_TAGS_BY_MODALITY:
+        return _RT_REQUESTED_TAGS_BY_MODALITY[modality]
+    if modality in RTRECORD_MODALITIES:
+        return _RTRECORD_REQUESTED_TAGS
+    # Unknown/blank modality: check minimal SOP identifiers
+    return ["SOPClassUID", "SOPInstanceUID"]
+
+
 def get_orthanc_patient_details(
     patient_orthanc_id: str,
     db: Optional[Session] = None,
@@ -285,6 +344,10 @@ def get_orthanc_patient_details(
     """
     Retrieve all studies and series for a patient in Orthanc,
     categorized into Plans, RT Records, and Offline Images (CBCT / REG).
+
+    Uses Orthanc /tools/find with Expand=True (and RequestedTags scoped strictly
+    to RTPLAN/RTDOSE/RTRECORD series) to avoid serial N+1 /series and
+    /instances/.../simplified-tags attachment reads across CT/CBCT/RTSTRUCT series.
     """
     with get_orthanc_client() as client:
         p_resp = client.get(f"/patients/{patient_orthanc_id}")
@@ -294,45 +357,169 @@ def get_orthanc_patient_details(
             raise ValueError(f"Orthanc error {p_resp.status_code}: {p_resp.text}")
 
         p_data = p_resp.json()
-        main_tags = p_data.get("MainDicomTags", {})
-        pid = str(main_tags.get("PatientID", "UNKNOWN") or "UNKNOWN")
-        pname = str(main_tags.get("PatientName", "") or "").replace("^", " ").strip()
+        main_tags = p_data.get("MainDicomTags", {}) or {}
+        raw_pid = str(main_tags.get("PatientID", "") or "")
+        raw_pname = str(main_tags.get("PatientName", "") or "")
+        pid = raw_pid or "UNKNOWN"
+        pname = raw_pname.replace("^", " ").strip()
         dob = str(main_tags.get("PatientBirthDate", "") or "")
         sex = str(main_tags.get("PatientSex", "") or "")
 
         studies_data: list[dict[str, Any]] = []
         all_series: list[dict[str, Any]] = []
 
-        study_ids = p_data.get("Studies", [])
+        study_ids: list[str] = list(p_data.get("Studies", []) or [])
+        study_id_set = set(study_ids)
+
+        # Build base query filter for /tools/find
+        base_query: dict[str, str] = {}
+        if raw_pid:
+            base_query["PatientID"] = raw_pid
+        elif raw_pname:
+            base_query["PatientName"] = raw_pname
+
+        # 1. Fetch studies in bulk via /tools/find (falls back to /studies/{sid} if needed)
+        study_map: dict[str, dict[str, Any]] = {}
+        if study_ids and base_query:
+            try:
+                st_find = client.post(
+                    "/tools/find",
+                    json={"Level": "Study", "Query": base_query, "Expand": True},
+                )
+                if st_find.status_code == 200:
+                    for st in st_find.json():
+                        if isinstance(st, dict) and st.get("ID") in study_id_set:
+                            study_map[st["ID"]] = st
+            except Exception as exc:
+                logger.debug(f"/tools/find Study fallback: {exc}")
+
         for sid in study_ids:
-            s_resp = client.get(f"/studies/{sid}")
-            if s_resp.status_code != 200:
+            if sid not in study_map:
+                s_resp = client.get(f"/studies/{sid}")
+                if s_resp.status_code == 200:
+                    st = s_resp.json()
+                    st.setdefault("ID", sid)
+                    study_map[sid] = st
+
+        # Map each expected series ID to its parent study ID
+        series_to_study: dict[str, str] = {}
+        for sid, st in study_map.items():
+            for ser_id in st.get("Series", []) or []:
+                series_to_study[ser_id] = sid
+
+        # 2. Fetch all series index metadata in one /tools/find call (no disk reads)
+        series_map: dict[str, dict[str, Any]] = {}
+        if study_map and base_query:
+            try:
+                ser_find = client.post(
+                    "/tools/find",
+                    json={"Level": "Series", "Query": base_query, "Expand": True},
+                )
+                if ser_find.status_code == 200:
+                    for ser in ser_find.json():
+                        if not isinstance(ser, dict):
+                            continue
+                        ser_id = ser.get("ID")
+                        parent_study = ser.get("ParentStudy")
+                        if ser_id and (parent_study in study_id_set or ser_id in series_to_study):
+                            series_map[ser_id] = ser
+            except Exception as exc:
+                logger.debug(f"/tools/find Series fallback: {exc}")
+
+        # Fallback only for any series missing from /tools/find
+        for ser_id in series_to_study:
+            if ser_id not in series_map:
+                ser_resp = client.get(f"/series/{ser_id}")
+                if ser_resp.status_code == 200:
+                    ser = ser_resp.json()
+                    ser.setdefault("ID", ser_id)
+                    series_map[ser_id] = ser
+
+        # 3. Fetch RequestedTags ONLY for RTPLAN / RTDOSE / RTRECORD (skipping CT/CBCT/RTSTRUCT/REG)
+        rt_modalities_present: set[str] = set()
+        rt_tag_modalities = {"RTPLAN", "RTDOSE", ""} | set(RTRECORD_MODALITIES)
+        for ser in series_map.values():
+            mod = str((ser.get("MainDicomTags") or {}).get("Modality", "") or "").upper()
+            if mod in rt_tag_modalities:
+                rt_modalities_present.add(mod)
+
+        requested_tags_by_series: dict[str, dict[str, Any]] = {}
+        if base_query and rt_modalities_present:
+            for mod in sorted(rt_modalities_present):
+                mod_query = dict(base_query)
+                if mod:
+                    mod_query["Modality"] = mod
+                try:
+                    rt_find = client.post(
+                        "/tools/find",
+                        json={
+                            "Level": "Series",
+                            "Query": mod_query,
+                            "Expand": True,
+                            "RequestedTags": _requested_tags_for_modality(mod),
+                        },
+                    )
+                    if rt_find.status_code == 200:
+                        for ser in rt_find.json():
+                            if not isinstance(ser, dict):
+                                continue
+                            ser_id = ser.get("ID")
+                            if ser_id in series_map and isinstance(ser.get("RequestedTags"), dict):
+                                requested_tags_by_series[ser_id] = ser["RequestedTags"]
+                except Exception as exc:
+                    logger.debug(f"/tools/find RequestedTags ({mod}) error: {exc}")
+
+        # Detect if RequestedTags stripped sequence (SQ) tags (e.g. older Orthanc versions)
+        sq_omitted_by_requested_tags = any(
+            str((series_map[ser_id].get("MainDicomTags") or {}).get("Modality", "")).upper() == "RTPLAN"
+            and bool(tags)
+            and not (tags.get("IonBeamSequence") or tags.get("BeamSequence"))
+            for ser_id, tags in requested_tags_by_series.items()
+            if ser_id in series_map
+        )
+
+        for sid in study_ids:
+            study = study_map.get(sid)
+            if not study:
                 continue
-            study = s_resp.json()
-            st_tags = study.get("MainDicomTags", {})
+            st_tags = study.get("MainDicomTags", {}) or {}
             study_desc = str(st_tags.get("StudyDescription", "") or "")
             study_date = str(st_tags.get("StudyDate", "") or "")
             study_uid = str(st_tags.get("StudyInstanceUID", "") or "")
 
             series_in_study: list[dict[str, Any]] = []
-            for ser_id in study.get("Series", []):
-                ser_resp = client.get(f"/series/{ser_id}")
-                if ser_resp.status_code != 200:
+            for ser_id in study.get("Series", []) or []:
+                ser = series_map.get(ser_id)
+                if not ser:
                     continue
-                ser = ser_resp.json()
-                ser_tags = ser.get("MainDicomTags", {})
+                ser_tags = ser.get("MainDicomTags", {}) or {}
                 modality = str(ser_tags.get("Modality", "") or "").upper()
                 ser_desc = str(ser_tags.get("SeriesDescription", "") or "")
                 ser_date = str(ser_tags.get("SeriesDate", "") or study_date)
                 ser_time = str(ser_tags.get("SeriesTime", "") or "")
                 ser_uid = str(ser_tags.get("SeriesInstanceUID", "") or "")
                 ser_num = str(ser_tags.get("SeriesNumber", "") or "")
-                instances = ser.get("Instances", [])
+                instances = ser.get("Instances", []) or []
                 num_instances = len(instances)
 
-                # Inspect first instance for deeper DICOM tags
-                extra_tags: dict[str, Any] = {}
-                if instances:
+                extra_tags: dict[str, Any] = dict(requested_tags_by_series.get(ser_id) or {})
+
+                # Only fall back to /instances/{id}/simplified-tags for RT series when
+                # RequestedTags was unavailable or omitted sequence tags needed for pairing/counts.
+                needs_simplified_fallback = False
+                if instances and modality in rt_tag_modalities:
+                    if not extra_tags:
+                        needs_simplified_fallback = True
+                    elif modality == "RTPLAN" and not (
+                        extra_tags.get("IonBeamSequence") or extra_tags.get("BeamSequence")
+                    ):
+                        needs_simplified_fallback = True
+                    elif modality == "RTDOSE" and sq_omitted_by_requested_tags and not extra_tags.get("ReferencedRTPlanSequence"):
+                        needs_simplified_fallback = True
+                    elif modality in RTRECORD_MODALITIES and not extra_tags.get("FractionGroupSequence"):
+                        needs_simplified_fallback = True
+
+                if needs_simplified_fallback:
                     try:
                         inst_resp = client.get(f"/instances/{instances[0]}/simplified-tags")
                         if inst_resp.status_code == 200:
